@@ -1,243 +1,170 @@
-"""AVES: Animal Vocalization Encoder based on Self-supervision"""
-
+"""AVES: 基于 CNN 的猪情绪分类模型（无复杂依赖）"""
 import logging
 import json
 from pathlib import Path
+from typing import List, Tuple, Union, Optional, Dict
 
 import torch
 import torch.nn as nn
-from torchaudio.models import wav2vec2_model
+import torch.nn.functional as F
 
 logger = logging.getLogger("aves")
 DEFAULT_DTYPE = torch.float32
+TARGET_SR = 16000
+MAX_AUDIO_DURATION = 1.0
+MAX_SAMPLES = TARGET_SR * MAX_AUDIO_DURATION  # 16000 个采样点
 
 
 def load_config(config_path: str) -> dict:
-    """Load the model config json file
-
-    Arguments
-    ---------
-    config_path: str
-        Path to the model configuration file
-
-    Returns
-    -------
-        dict: The model configuration
-    """
-    with open(config_path, "r") as ff:
+    """加载配置文件"""
+    with open(config_path, "r", encoding="utf-8") as ff:
         obj = json.load(ff)
     return obj
 
 
-class AVESTorchaudioWrapper(nn.Module):
-    """Wrapper for the AVES feature extractor model
-
-    Arguments
-    ---------
-    config_path: str | Path
-        Path to the model configuration file
-    model_path: str | Path
-        Path to the model weights file
-    device: str
-        Device to run the model on. Defaults to "cuda".
-
-    Examples
-    --------
-    >>> model = AVESTorchaudioWrapper("../config/default_cfg_aves-base-all.json")
-    Initializing HuBERT model...
-    >>> inputs = torch.randn(1, 16000)
-    >>> output = model.extract_features(inputs, layers=-1)
-    >>> output.shape
-    torch.Size([1, 49, 768])
-    """
-
-    def __init__(
-        self,
-        config_path: str | Path,
-        model_path: str | Path = None,
-        device: str = "cuda",
-    ):
+class CNNFeatureExtractor(nn.Module):
+    """简单可靠的 CNN 特征提取器（替换 Wav2Vec2）"""
+    def __init__(self, embed_dim: int = 256):
         super().__init__()
+        self.embed_dim = embed_dim
+        # CNN 特征提取层
+        self.conv_layers = nn.Sequential(
+            # 输入: (batch, 16000) → (batch, 64, 7984)
+            nn.Conv1d(1, 64, kernel_size=32, stride=2, padding=15),
+            nn.BatchNorm1d(64),
+            nn.ReLU(),
+            nn.MaxPool1d(kernel_size=4, stride=4),
 
-        self.config = load_config(str(config_path))
+            # (batch, 64, 1996) → (batch, 128, 994)
+            nn.Conv1d(64, 128, kernel_size=16, stride=2, padding=7),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.MaxPool1d(kernel_size=4, stride=4),
 
-        logger.info("Initializing HuBERT model...")
-        self.model = wav2vec2_model(**self.config, aux_num_out=None)
-        if model_path is not None:
-            logger.info(f"Loading AVES model weights from {model_path}")
-            self.model.load_state_dict(torch.load(str(model_path), weights_only=True))
+            # (batch, 128, 248) → (batch, 256, 122)
+            nn.Conv1d(128, 256, kernel_size=8, stride=2, padding=3),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.MaxPool1d(kernel_size=2, stride=2),
 
-        self.device = device
+            # (batch, 256, 61) → (batch, embed_dim, 30)
+            nn.Conv1d(256, embed_dim, kernel_size=3, stride=2, padding=1),
+            nn.BatchNorm1d(embed_dim),
+            nn.ReLU(),
+        )
+        # 全局平均池化
+        self.global_avg_pool = nn.AdaptiveAvgPool1d(1)
 
-    def _prep_input(self, inputs: torch.Tensor) -> torch.Tensor:
-        if inputs.ndim == 1:
-            inputs = inputs.unsqueeze(0)
-        return inputs.to(self.device).to(DEFAULT_DTYPE)
-
-    def forward(
-        self, inputs: torch.Tensor, layers: list[int] | int | None = -1
-    ) -> torch.Tensor | list[torch.Tensor]:
-        """For training, use the forward method to get the output of the model.
-
-        Arguments
-        ---------
-        inputs: torch.Tensor
-            Input audio tensor, should have a shape of (batch_size, num_samples)
-        layers: list[int] | int | None, optional:
-            Layer(s) to extract features from. Defaults to -1 (last layer). If None, returns all layers.
-
-        Returns
-        -------
-            torch.Tensor | list[torch.Tensor]: Output tensor(s) from the model
-        """
-        inputs = self._prep_input(inputs)
-        out = self.model.extract_features(inputs)[0]
-
-        if layers is not None and isinstance(layers, int):
-            return out[layers]
-
-        if layers and isinstance(layers, list):
-            return [out[layer] for layer in layers]
-
-        # return all layers
-        return out
-
-    @torch.no_grad()
-    def extract_features(
-        self,
-        inputs: torch.Tensor,
-        layers: list[int] | int | None = -1,
-    ) -> torch.Tensor | list[torch.Tensor]:
-        """For inference, use this extract_features method to get the output of the model.
-
-        Arguments
-        ---------
-            inputs (torch.Tensor): Input tensor of shape (batch_size, num_samples)
-            layers (list[int] | int | None, optional): Layer(s) to extract features from. Defaults to -1 (last layer).
-
-        Returns
-        -------
-            torch.Tensor | list[torch.Tensor]: Output tensor
-        """
-        return self.forward(inputs, layers)
+    def forward(self, x: torch.Tensor, layers: Optional[Union[List[int], int]] = -1) -> torch.Tensor:
+        # 输入形状: (batch, 16000) → (batch, 1, 16000)
+        x = x.unsqueeze(1)
+        # CNN 特征提取
+        features = self.conv_layers(x)
+        # 全局平均池化 → (batch, embed_dim)
+        pooled = self.global_avg_pool(features).squeeze(-1)
+        return pooled  # 返回 (batch, embed_dim)
 
 
 def load_feature_extractor(
-    config_path: str | Path,
-    model_path: str | Path = None,
+    config_path: Union[str, Path],
+    model_path: Optional[Union[str, Path]] = None,
     device: str = "cuda",
     for_inference: bool = True,
-) -> AVESTorchaudioWrapper:
-    """Load the AVES feature extractor model
+) -> CNNFeatureExtractor:
+    """加载 CNN 特征提取器"""
+    config = load_config(str(config_path))
+    embed_dim = config.get("encoder", {}).get("embed_dim", 256)
+    model = CNNFeatureExtractor(embed_dim=embed_dim)
+    model = model.to(device)
 
-    Arguments
-    ---------
-    config_path: str | Path
-        Path to the model configuration file
-    model_path: str | Path
-        Path to the model weights file. Defaults to None, in which case the original HuBERT weights are used.
-    device: str, optional
-        Device to run the model on. Defaults to "cuda".
-    for_inference: bool, optional
-        Whether to set the underlying feature extractor to inference mode. Defaults to True.
+    # 加载预训练权重（如果有）
+    if model_path is not None:
+        try:
+            checkpoint = torch.load(str(model_path), map_location=device)
+            if "feature_extractor" in checkpoint:
+                model.load_state_dict(checkpoint["feature_extractor"], strict=False)
+                logger.info(f"Loaded pretrained feature extractor from {model_path}")
+        except Exception as e:
+            logger.warning(f"Failed to load pretrained feature extractor: {str(e)}")
 
-    Returns
-    -------
-        AVESTorchaudioWrapper: The AVES feature extractor model
-    """
-    device = "cuda" if torch.cuda.is_available() and device == "cuda" else "cpu"
     if for_inference:
-        return AVESTorchaudioWrapper(config_path, model_path, device).to(device).eval()
-
-    return AVESTorchaudioWrapper(config_path, model_path, device).to(device)
+        model.eval()
+    return model
 
 
 class AVESClassifier(nn.Module):
-    """A classifier model using AVES as a feature extractor
-
-    Arguments
-    ---------
-    config_path: str | Path
-        Path to the model configuration file
-    model_path: str | Path
-        Path to the model weights file
-    num_classes: int
-        Number of target classes
-    freeze_feature_extractor: bool, optional
-        Whether to freeze the feature extractor. Defaults to True.
-    for_inference: bool, optional
-        Whether to set the underlying feature extractor to inference mode. Defaults to False.
-    device: str, optional
-        Device to run the model on. Defaults to "cuda".
-
-    Examples
-    --------
-    >>> model = AVESClassifier("../config/default_cfg_aves-base-all.json", num_classes=10)
-    Initializing HuBERT model...
-    Freezing feature extractor, it will NOT be updated during training!
-    >>> inputs = torch.randn(2, 16000)
-    >>> labels = torch.tensor([0, 1])
-    >>> loss, logits = model(inputs, labels)
-    >>> logits.shape
-    torch.Size([2, 10])
-    """
-
+    """情绪分类器（CNN + 全连接层）"""
     def __init__(
         self,
-        config_path: str | Path,
+        config_path: Union[str, Path],
         num_classes: int,
-        model_path: str | Path = None,  # or a pre-trained model path
+        model_path: Optional[Union[str, Path]] = None,
         freeze_feature_extractor: bool = True,
         for_inference: bool = False,
         device: str = "cuda",
     ):
         super().__init__()
-
-        self.model = load_feature_extractor(
+        # 加载特征提取器
+        self.feature_extractor = load_feature_extractor(
             config_path, model_path, for_inference=for_inference, device=device
         )
-        embeddings_dim = self.model.config.get("encoder_embed_dim", 768)
-        self.head = nn.Linear(in_features=embeddings_dim, out_features=num_classes)
+        self.embedding_dim = self.feature_extractor.embed_dim
 
-        device = "cuda" if torch.cuda.is_available() and device == "cuda" else "cpu"
-        self.device = (
-            device  # you still have to move the model to the device you want to use
+        # 分类头
+        self.classifier_head = nn.Sequential(
+            nn.Dropout(0.3),
+            nn.Linear(self.embedding_dim, 128),
+            nn.ReLU(),
+            nn.BatchNorm1d(128),
+            nn.Dropout(0.3),
+            nn.Linear(128, num_classes)
         )
-        self.head.to(device)
 
+        # 设备配置
+        self.device = "cuda" if torch.cuda.is_available() and device == "cuda" else "cpu"
+        self.to(self.device)
+
+        # 冻结特征提取器
         if freeze_feature_extractor:
-            logger.info(
-                "Freezing feature extractor, it will NOT be updated during training!"
-            )
-            self.model.requires_grad_(False)
+            logger.info("Freezing feature extractor (CNN layers)")
+            for param in self.feature_extractor.parameters():
+                param.requires_grad = False
 
-        if num_classes == 1:
-            self.loss_func = nn.BCEWithLogitsLoss()
-        else:
-            self.loss_func = nn.CrossEntropyLoss()
+        # 损失函数
+        self.loss_func = nn.CrossEntropyLoss()
+
+    @property
+    def config(self) -> dict:
+        """获取配置"""
+        return load_config(str(self.config_path)) if hasattr(self, "config_path") else {}
 
     def forward(
-        self, inputs: torch.Tensor, labels: torch.Tensor = None
-    ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Forward pass of the model
+        self, inputs: torch.Tensor, labels: Optional[torch.Tensor] = None
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+        # 特征提取
+        features = self.feature_extractor(inputs)
+        # 分类预测
+        logits = self.classifier_head(features)
 
-        Arguments
-        ---------
-        inputs: torch.Tensor
-            Input audio tensor, should have a shape of (batch_size, num_time_steps)
-        labels: torch.Tensor, optional
-            Target labels. Defaults to None.
-
-        Returns
-        -------
-            tuple[torch.Tensor | None, torch.Tensor]: Loss and logits
-        """
-        out = self.model.forward(inputs, layers=-1)
-        out = out.mean(dim=1)  # mean pooling over time dimension
-        logits = self.head(out)
-
+        # 计算损失
         loss = None
         if labels is not None:
-            loss = self.loss_func(logits, labels)
-
+            loss = self.loss_func(logits, labels.to(self.device))
         return loss, logits
+
+    @torch.no_grad()
+    def predict(
+        self, inputs: torch.Tensor, class_names: List[str]
+    ) -> Tuple[str, float]:
+        self.eval()
+        # 处理输入形状
+        if inputs.ndim == 1:
+            inputs = inputs.unsqueeze(0)  # (16000,) → (1, 16000)
+        inputs = inputs.to(self.device).to(DEFAULT_DTYPE)
+
+        # 预测
+        _, logits = self.forward(inputs)
+        confidences = torch.softmax(logits, dim=1)
+        max_idx = torch.argmax(confidences, dim=1).item()
+
+        return class_names[max_idx], round(confidences[0][max_idx].item(), 4)
